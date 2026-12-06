@@ -17,7 +17,7 @@ More: https://signalcheckerhq.org/mcp-server/
 | `position_size` | Position size so the stop loses only the chosen share of the account (fees included), margin needed, liquidation vs stop. |
 | `leverage_survival` | For a coin: share of the last ~1,000 hourly entries that 2x–100x would have lost to liquidation within the holding time, and the leverage 90% / 99% of entries survived. |
 | `leverage_ceiling` | Today's Leverage Ceiling for 12 major coins: the highest leverage 99 in 100 real entries survived (1-day / 1-week, long / short), with the value 7 and 30 days ago. |
-| `crash_check` | Which leverage survived the latest crypto crash: for the last 24 hours and the biggest 24-hour Bitcoin drop of the last 30 days, each of 12 coins' fall and the share of hourly longs liquidated at 2x–100x before the bottom, plus the highest leverage a long opened at the top survived. Updated twice a day. |
+| `crash_check` | Which leverage survived the latest crypto crash: for the last 24 hours and the biggest 24-hour Bitcoin drop of the last 30 days, each of 12 coins' fall and the share of hourly longs liquidated at 2x–100x before the bottom, plus the highest leverage a long opened at the top survived; with `window: "rally"`, the biggest 24-hour rise of the last 30 days for shorts. Updated twice a day. |
 
 All tools are annotated `readOnlyHint: true`.
 

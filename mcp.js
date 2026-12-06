@@ -1,13 +1,14 @@
 // Cloudflare Pages Function: the SignalCheckerHQ MCP server at https://signalcheckerhq.org/mcp
 // Added 2026-11-26 (Ilona: "do it all" on the marketing research, idea 3). AI assistants (Claude, ChatGPT and others that
 // speak the Model Context Protocol) can call our free, read-only checks. Streamable HTTP transport, stateless, JSON
-// responses only (no SSE stream, no sessions). Nothing is stored and no account or key is needed.
+// responses only (no SSE stream, no sessions). No request content is stored (only a daily count per tool) and no account or key is needed.
 // Tools: check_signal_call (same engine as the Telegram bot), liquidation_price, position_size, leverage_survival,
-// leverage_ceiling (added 2026-11-27: today's Leverage Ceiling from /leverage-ceiling/data.json).
+// leverage_ceiling (added 2026-11-27: today's Leverage Ceiling from /leverage-ceiling/data.json),
+// crash_check (added 2026-12-06: the latest and the biggest 24-hour crash of the last 30 days from /crash-check/data.json).
 import { checkMessage, budgetFetch, ORDER } from "./api/tg.js";
 import { makeCore, LABELS } from "./_lib/sccore.js";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const CORS = {
   "access-control-allow-origin": "*",
@@ -28,7 +29,7 @@ export const TOOLS = [
       properties: {
         text: { type: "string", description: "The signal post as written, e.g. 'BTC LONG entry 91500 SL 89800 TP1 93000 TP2 94500 10x'." },
         posted_at: { type: "string", description: "When the call was posted, ISO 8601 (e.g. 2026-11-20T14:00:00Z). Needed unless the text itself contains the date and time." },
-        lang: { type: "string", enum: ["en", "es", "ru"], description: "Language of the answer. Default en." },
+        lang: { type: "string", enum: ["en", "es", "ru", "id", "ar"], description: "Language of the answer. Default en." },
       },
       required: ["text"],
     },
@@ -72,7 +73,7 @@ export const TOOLS = [
   {
     name: "leverage_survival",
     title: "Which leverage survived a coin's normal swings",
-    description: "Tests every hour of roughly the last 1,000 hours as an entry on real hourly prices of a coin and reports, for 2x to 100x, the share of entries that would have been liquidated within the holding time by normal price swings (isolated margin), and the highest leverage that 90% and 99% of entries survived. Use it to answer 'what leverage is safe for this coin?' with data.",
+    description: "Tests every hour of roughly the last 1,000 hours as an entry on real hourly prices of a coin and reports, for 2x to 100x, the share of entries that would have been liquidated within the holding time by normal price swings (isolated margin), and the highest leverage that 90% and 99% of entries survived. Use it to answer 'how much leverage did this coin's normal swings allow?' with data.",
     inputSchema: {
       type: "object",
       properties: {
@@ -97,7 +98,22 @@ export const TOOLS = [
     },
     annotations: RO,
   },
+  {
+    name: "crash_check",
+    title: "Crash Check: which leverage survived the latest crypto drop",
+    description: "Returns SignalCheckerHQ's Crash Check, updated twice a day: for the 24 hours ending at Bitcoin's lowest hour, each coin's fall from high to low, the share of the 24 hourly long entries liquidated before the bottom at 2x to 100x (isolated margin, 0.5% maintenance margin, no fees or funding), and the highest leverage a long opened at the top survived. Two windows: 'biggest' = the biggest 24-hour Bitcoin drop of the last 30 days, 'last24' = the last 24 hours. Covers BTC, ETH, SOL, XRP, DOGE, ADA, LINK, AVAX, LTC, DOT, SUI, XLM. Use it for 'how bad was the crash for leveraged traders?' questions.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        window: { type: "string", enum: ["biggest", "last24", "both"], description: "Which 24-hour window. Default: both." },
+        coin: { type: "string", description: "Ticker, e.g. BTC. Empty = all 12 coins." },
+      },
+    },
+    annotations: RO,
+  },
 ];
+// 2026-12-01: the Claude directory reads the human-readable name from annotations.title too.
+for (const t of TOOLS) t.annotations = { title: t.title, ...t.annotations };
 
 const n = (v, d = 2) => Number(v).toLocaleString("en-US", { maximumFractionDigits: v >= 1000 ? 2 : v >= 1 ? 4 : 8, minimumFractionDigits: 0 });
 const usd = v => "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -176,16 +192,26 @@ export async function leverageSurvival(a, nowMs = Date.now()) {
     "Fees and funding not included. Interactive version: https://signalcheckerhq.org/leverage-survival-calculator/", NFA].join("\n"));
 }
 
+// The closing lines of a signal check, in the answer's language (the check itself is already translated).
+const DEMO = "https://signalcheckerhq.org/{p}signal-checker-demo/?utm_source=mcp";
+export const CHECK_FOOT = {
+  en: "Check more calls or a whole channel: " + DEMO.replace("{p}", "") + "\nPast prices, not a forecast. Not financial advice.",
+  es: "Comprueba más señales o un canal entero: " + DEMO.replace("{p}", "es/") + "\nPrecios pasados, no una previsión. No es asesoramiento financiero.",
+  ru: "Проверить больше сигналов или весь канал: " + DEMO.replace("{p}", "ru/") + "\nПрошлые цены, не прогноз. Не финансовый совет.",
+  id: "Cek lebih banyak sinyal atau seluruh channel: " + DEMO.replace("{p}", "") + "\nHarga masa lalu, bukan prediksi. Bukan nasihat keuangan.",
+  ar: "افحص توصيات أكثر أو قناة كاملة: " + DEMO.replace("{p}", "") + "\nأسعار سابقة، لا توقعات. ليس نصيحة مالية."
+};
+
 export async function checkSignal(a, nowMs = Date.now()) {
   const text = typeof a.text === "string" ? a.text.slice(0, 5000) : "";
   if (!text.trim()) return err("Need the signal text.");
   let posted = null;
   if (a.posted_at) { posted = Date.parse(a.posted_at); if (!isFinite(posted)) return err("posted_at must be an ISO 8601 date and time, e.g. 2026-11-20T14:00:00Z."); }
-  const lang = ["en", "es", "ru"].includes(a.lang) ? a.lang : "en";
+  const lang = ["en", "es", "ru", "id", "ar"].includes(a.lang) ? a.lang : "en";
   const r = await checkMessage(text, posted, lang, nowMs);
   let t = htmlToText(r.html); const cut = t.indexOf("\n\n" + t.split("\n").find(x => x.includes("utm_source=telegram")));
   if (cut > 0) t = t.slice(0, cut);
-  return txt(t + "\n\nCheck more calls or a whole channel: https://signalcheckerhq.org/signal-checker-demo/?utm_source=mcp\nPast prices, not a forecast. Not financial advice.");
+  return txt(t + "\n\n" + CHECK_FOOT[lang]);
 }
 
 export async function leverageCeiling(a, fetcher = fetch) {
@@ -205,6 +231,34 @@ export async function leverageCeiling(a, fetcher = fetch) {
     "All coins, chart and free alert: https://signalcheckerhq.org/leverage-ceiling/?utm_source=mcp", "Data: CC BY 4.0, credit SignalCheckerHQ. Past price moves, fees and funding not included. Not a forecast, not financial advice."].join("\n"));
 }
 
+const STUDY = "https://signalcheckerhq.org/research/bitcoin-crash-december-2026/?utm_source=mcp";
+const usdP = (x) => "$" + (x >= 100 ? Math.round(x).toLocaleString("en-US") : x >= 1 ? x.toFixed(2) : x.toPrecision(3));
+export async function crashCheck(a, fetcher = fetch) {
+  let d;
+  try { const r = await fetcher("https://signalcheckerhq.org/crash-check/data.json"); if (!r.ok) throw new Error(r.status); d = await r.json(); }
+  catch (e) { return err("The Crash Check data didn't load just now. Try again in a minute."); }
+  const want = typeof a.coin === "string" && a.coin.trim() ? a.coin.trim().toUpperCase() : null;
+  const win = ["biggest", "last24"].includes(a.window) ? [a.window] : ["biggest", "last24"];
+  const any = d.events && d.events[win[0]] && d.events[win[0]].coins;
+  if (!any) return err("The Crash Check data didn't load just now. Try again in a minute.");
+  if (want && !any[want]) return err(`No Crash Check for ${want}. Covered: ${Object.keys(any).join(", ")}. Use leverage_survival for other coins.`);
+  const show = [5, 10, 20, 50].filter((L) => d.levs.includes(L));
+  const head = { biggest: "Biggest 24-hour Bitcoin drop of the last 30 days", last24: "Last 24 hours" };
+  const out = [`SignalCheckerHQ Crash Check (made ${d.made}; ${d.source}). For the ${d.win_h} hours ending at Bitcoin's lowest hour: each coin's fall from high to low, the share of the ${d.win_h} hourly long entries liquidated before the bottom, and the highest leverage a long opened at the top survived.`];
+  for (const w of win) {
+    const e = d.events[w]; if (!e) continue;
+    out.push("", `${head[w]} (bottom ${e.bottom}):`);
+    for (const [c, v] of Object.entries(e.coins)) {
+      if (want && c !== want) continue;
+      const liq = show.map((L) => `${L}x ${v.liq[String(L)]}%`).join(", ");
+      out.push(`${v.name} (${c}): fell ${v.drop}% (${usdP(v.hi)} to ${usdP(v.lo)}); longs liquidated: ${liq}; a long opened at the top survived up to ${v.top_lev ? v.top_lev + "x" : "no leverage tested"}.`);
+    }
+  }
+  out.push("", "Full table and chart: https://signalcheckerhq.org/crash-check/?utm_source=mcp", `Study: Bitcoin's December 2026 crash in numbers: ${STUDY}`,
+    "Lows differ by exchange (brief wicks). Data: CC BY 4.0, credit SignalCheckerHQ. Past price moves, fees and funding not included. Not a forecast, not financial advice.");
+  return txt(out.join("\n"));
+}
+
 export async function callTool(name, args, nowMs) {
   args = args && typeof args === "object" ? args : {};
   if (name === "liquidation_price") return liquidationPrice(args);
@@ -212,10 +266,11 @@ export async function callTool(name, args, nowMs) {
   if (name === "leverage_survival") return leverageSurvival(args, nowMs);
   if (name === "check_signal_call") return checkSignal(args, nowMs);
   if (name === "leverage_ceiling") return leverageCeiling(args);
+  if (name === "crash_check") return crashCheck(args);
   return null;
 }
 
-const INSTRUCTIONS = "SignalCheckerHQ checks crypto trading claims on real prices with fees counted. Use check_signal_call when a user shares a signal post and asks whether it really won; liquidation_price and position_size for planning a leveraged trade; leverage_survival to show how often each leverage was liquidated on a coin's real hourly prices; leverage_ceiling for today's daily Leverage Ceiling on 12 major coins. All tools are free and read-only. Results are about past prices, not forecasts or advice.";
+const INSTRUCTIONS = "SignalCheckerHQ checks crypto trading claims on real prices with fees counted. Use check_signal_call when a user shares a signal post and asks whether it really won; liquidation_price and position_size for planning a leveraged trade; leverage_survival to show how often each leverage was liquidated on a coin's real hourly prices; leverage_ceiling for today's daily Leverage Ceiling on 12 major coins; crash_check for which leverage survived the latest and the biggest recent crypto drop. All tools are free and read-only. Results are about past prices, not forecasts or advice.";
 
 export async function handleRpc(m, nowMs = Date.now()) {
   if (!m || m.jsonrpc !== "2.0" || typeof m.method !== "string") return { jsonrpc: "2.0", id: m && m.id !== undefined ? m.id : null, error: { code: -32600, message: "Invalid Request" } };
@@ -254,9 +309,21 @@ export async function onRequestGet({ request }) {
   return Response.redirect(new URL("/mcp-server/", request.url).toString(), 302);
 }
 
-export async function onRequestPost({ request }) {
+// How many times each tool is used per day (KV "mcp:<date>:<tool>"; only the count, never the request). Read with /api/tg?stats=1.
+export async function countTools(msgs, kv, day = new Date().toISOString().slice(0, 10)) {
+  if (!kv) return;
+  for (const m of msgs) {
+    if (!m || m.method !== "tools/call" || !m.params || !TOOLS.some(t => t.name === m.params.name)) continue;
+    const k = `mcp:${day}:${m.params.name}`;
+    await kv.put(k, String(parseInt((await kv.get(k)) || "0", 10) + 1), { expirationTtl: 60 * 60 * 24 * 400 });
+  }
+}
+
+export async function onRequestPost({ request, env, waitUntil }) {
   let body;
   try { body = await request.json(); } catch (e) { return J({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400); }
+  const cnt = countTools(Array.isArray(body) ? body.slice(0, 10) : [body], env && env.SUBSCRIBERS).catch(() => {});
+  if (waitUntil) waitUntil(cnt);
   if (Array.isArray(body)) {
     if (!body.length || body.length > 10) return J({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400);
     const out = (await Promise.all(body.map(x => handleRpc(x)))).filter(Boolean);

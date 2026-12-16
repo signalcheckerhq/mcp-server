@@ -55,7 +55,7 @@ curl -s https://signalcheckerhq.org/mcp -H 'content-type: application/json' \
 ## Example prompts
 
 - "Did this signal really win? ETH SHORT 3450, SL 3520, TP 3300, 20x, posted Nov 20 at 14:00 UTC"
-- "What leverage is safe on SOL if I hold for 2 days?"
+- "How much leverage did SOL's normal swings allow for a 2-day hold?"
 - "I have $2,000 and risk 1%. Entry 91,000, stop 89,500. How big should the position be at 5x?"
 
 ## Rules and limits

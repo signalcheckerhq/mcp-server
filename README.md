@@ -21,14 +21,17 @@ More: https://signalcheckerhq.org/mcp-server/
 
 All tools are annotated `readOnlyHint: true`.
 
+## Listings
+Listed in the [Claude connectors directory](https://claude.ai/directory/connectors/signalcheckerhq) (community connector) and the official MCP Registry.
+
 ## Official MCP Registry
 Listed as `org.signalcheckerhq/signalcheckerhq` in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=signalcheckerhq) (remote, Streamable HTTP, no authentication).
 
 ## Add it
 
-**Claude** (claude.ai or desktop): Settings → Connectors → Add custom connector → paste `https://signalcheckerhq.org/mcp`.
+**Claude** (claude.ai or desktop): open [SignalCheckerHQ in the Claude connectors directory](https://claude.ai/directory/connectors/signalcheckerhq) and connect it. Or: Settings → Connectors → Add custom connector → paste `https://signalcheckerhq.org/mcp`.
 
-**ChatGPT**: where custom connectors are available (developer mode), add a connector with the same URL.
+**ChatGPT**: install the [SignalCheckerHQ app](https://chatgpt.com/plugins/plugin_asdk_app_6b102c43f9d48191a82433efbcabbed8). Or, where custom connectors are available (developer mode), add a connector with the same URL.
 
 **Cursor / VS Code / Windsurf / other clients:**
 

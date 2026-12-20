@@ -4,11 +4,13 @@
 // responses only (no SSE stream, no sessions). No request content is stored (only a daily count per tool) and no account or key is needed.
 // Tools: check_signal_call (same engine as the Telegram bot), liquidation_price, position_size, leverage_survival,
 // leverage_ceiling (added 2026-11-27: today's Leverage Ceiling from /leverage-ceiling/data.json),
-// crash_check (added 2026-12-06: the latest and the biggest 24-hour crash of the last 30 days from /crash-check/data.json).
+// crash_check (rally window for shorts added 2026-12-06 noon; added 2026-12-06: the latest and the biggest 24-hour crash of the last 30 days from /crash-check/data.json).
 import { checkMessage, budgetFetch, ORDER } from "./api/tg.js";
 import { makeCore, LABELS } from "./_lib/sccore.js";
+import { tool, note } from "./_lib/trace.js";
+import { sentryMiddleware } from "./_lib/sentry.js";
 
-const VERSION = "1.2.0";
+const VERSION = "1.4.1";
 const PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const CORS = {
   "access-control-allow-origin": "*",
@@ -47,6 +49,7 @@ export const TOOLS = [
         leverage: { type: "number", minimum: 1, maximum: 200, description: "Leverage multiple, e.g. 10 for 10x. Isolated margin is assumed." },
         stop: { type: "number", exclusiveMinimum: 0, description: "Optional stop-loss price. If given, the answer says whether liquidation comes before the stop." },
         maintenance_margin_pct: { type: "number", minimum: 0, maximum: 10, description: "Maintenance margin in percent. Default 0.5." },
+        coin: { type: "string", description: "Optional ticker, e.g. BTC. Only used to link that coin's own liquidation calculator page." },
       },
       required: ["side", "entry", "leverage"],
     },
@@ -64,7 +67,8 @@ export const TOOLS = [
         entry: { type: "number", exclusiveMinimum: 0, description: "Planned entry price." },
         stop: { type: "number", exclusiveMinimum: 0, description: "Stop-loss price. Below the entry for a long, above it for a short; the side is read from this." },
         leverage: { type: "number", minimum: 1, maximum: 200, description: "Leverage used to work out the margin needed. Optional, default 1 (no leverage)." },
-        fee_pct: { type: "number", minimum: 0, maximum: 1, description: "Fee per side in percent. Default 0.05." },
+        fee_pct: { type: "number", minimum: 0, maximum: 1, description: "Fee per side in percent. Default 0.1 (same as the website calculator and the signal checks)." },
+        coin: { type: "string", description: "Optional ticker, e.g. SOL. Only used to link that coin's own position size calculator page." },
       },
       required: ["account", "risk_pct", "entry", "stop"],
     },
@@ -101,11 +105,11 @@ export const TOOLS = [
   {
     name: "crash_check",
     title: "Crash Check: which leverage survived the latest crypto drop",
-    description: "Returns SignalCheckerHQ's Crash Check, updated twice a day: for the 24 hours ending at Bitcoin's lowest hour, each coin's fall from high to low, the share of the 24 hourly long entries liquidated before the bottom at 2x to 100x (isolated margin, 0.5% maintenance margin, no fees or funding), and the highest leverage a long opened at the top survived. Two windows: 'biggest' = the biggest 24-hour Bitcoin drop of the last 30 days, 'last24' = the last 24 hours. Covers BTC, ETH, SOL, XRP, DOGE, ADA, LINK, AVAX, LTC, DOT, SUI, XLM. Use it for 'how bad was the crash for leveraged traders?' questions.",
+    description: "Returns SignalCheckerHQ's Crash Check, updated twice a day: for the 24 hours ending at Bitcoin's lowest hour, each coin's fall from high to low, the share of the 24 hourly long entries liquidated before the bottom at 2x to 100x (isolated margin, 0.5% maintenance margin, no fees or funding), and the highest leverage a long opened at the top survived. Windows: 'biggest' = the biggest 24-hour Bitcoin drop of the last 30 days, 'last24' = the last 24 hours, 'rally' = the biggest 24-hour Bitcoin RISE of the last 30 days, for shorts (share of hourly short entries liquidated before the top, and the highest leverage a short opened at the bottom survived). Covers BTC, ETH, SOL, XRP, DOGE, ADA, LINK, AVAX, LTC, DOT, SUI, XLM. Use it for 'how bad was the crash (or the bounce) for leveraged traders?' questions.",
     inputSchema: {
       type: "object",
       properties: {
-        window: { type: "string", enum: ["biggest", "last24", "both"], description: "Which 24-hour window. Default: both." },
+        window: { type: "string", enum: ["biggest", "last24", "rally", "both", "all"], description: "Which 24-hour window. both = biggest + last24 (the default); all = biggest + last24 + rally." },
         coin: { type: "string", description: "Ticker, e.g. BTC. Empty = all 12 coins." },
       },
     },
@@ -126,6 +130,15 @@ function htmlToText(h) {
   return String(h).replace(/<br\s*\/?>/g, "\n").replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 }
 
+// 2026-12-10: the coins with their own calculator pages on the site (coincalc.py); other coins get the general page.
+// 2026-12-18: + BNB, PEPE, TON, HYPE (markets.EXTRA; they have liquidation and position size pages, the only two linked here).
+export const COIN_SLUG = { BTC: "bitcoin", ETH: "ethereum", SOL: "solana", XRP: "xrp", DOGE: "dogecoin", ADA: "cardano", LINK: "chainlink",
+  AVAX: "avalanche", LTC: "litecoin", DOT: "polkadot", SUI: "sui", XLM: "stellar", BNB: "bnb", PEPE: "pepe", TON: "toncoin", HYPE: "hyperliquid" };
+export function calcUrl(tool, coin) {
+  const c = String(coin || "").toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/(USDT|USDC|USD|PERP)$/, "");
+  return "https://signalcheckerhq.org/" + (COIN_SLUG[c] ? `coins/${COIN_SLUG[c]}/` : "") + tool + "/?utm_source=mcp";
+}
+
 export function liq(side, entry, lev, mm) { return side === "long" ? entry * (1 - 1 / lev + mm) : entry * (1 + 1 / lev - mm); }
 
 export function liquidationPrice(a) {
@@ -144,12 +157,12 @@ export function liquidationPrice(a) {
       out.push(`Highest leverage this stop allows: about ${maxL < 10 ? maxL.toFixed(1) : Math.floor(maxL)}x.`);
     }
   }
-  out.push("Exchanges add fees, funding and their own mark price, so real liquidation can come a little earlier. Calculator: https://signalcheckerhq.org/liquidation-calculator/");
+  out.push("Exchanges add fees, funding and their own mark price, so real liquidation can come a little earlier. Calculator: " + calcUrl("liquidation-calculator", a.coin));
   return txt(out.join("\n"));
 }
 
 export function positionSize(a) {
-  const A = a.account, r = a.risk_pct / 100, E = a.entry, S = a.stop, L = fin(a.leverage) ? a.leverage : 1, f = (fin(a.fee_pct) ? a.fee_pct : 0.05) / 100;
+  const A = a.account, r = a.risk_pct / 100, E = a.entry, S = a.stop, L = fin(a.leverage) ? a.leverage : 1, f = (fin(a.fee_pct) ? a.fee_pct : 0.1) / 100;
   if (![A, r, E, S].every(v => fin(v) && v > 0) || E === S || !(L >= 1 && L <= 200) || r > 1) return err("Need account, risk_pct, entry and stop > 0, entry ≠ stop, leverage 1–200.");
   const side = S < E ? "long" : "short", sd = Math.abs(E - S) / E, risk = A * r;
   const lossPerUnit = sd + 2 * f;                     // stop distance plus fees on the way in and out
@@ -161,7 +174,7 @@ export function positionSize(a) {
     const p = liq(side, E, L, 0.005), before = side === "long" ? p >= S : p <= S;
     out.push(before ? `Warning: at ${L}x liquidation (≈ ${n(p)}) comes before the stop. Use at most about ${Math.floor(1 / (sd + 0.005))}x.` : `At ${L}x liquidation (≈ ${n(p)}) is beyond the stop. Leverage changes the margin, not the risk.`);
   }
-  out.push("Calculator: https://signalcheckerhq.org/position-size-calculator/");
+  out.push("Calculator: " + calcUrl("position-size-calculator", a.coin));
   return txt(out.join("\n"));
 }
 
@@ -189,7 +202,8 @@ export async function leverageSurvival(a, nowMs = Date.now()) {
   return txt([`${coin} ${lng ? "long" : "short"}, held ${H}h, ${E} hourly entries from ${from} to ${to} (source: ${({ cb: "Coinbase", gt: "Gate.io", bn: "Binance" })[core.src(coin)] || "exchange"}; isolated margin, ${(mm * 100).toFixed(2)}% maintenance margin):`,
     ...rows,
     `Highest leverage that 90% of entries survived: ${safe(0.9)}; 99% of entries: ${safe(0.99)}.`,
-    "Fees and funding not included. Interactive version: https://signalcheckerhq.org/leverage-survival-calculator/", NFA].join("\n"));
+    "Fees and funding not included. Interactive version: https://signalcheckerhq.org/leverage-survival-calculator/" +
+      (COIN_SLUG[coin] ? `\nLiquidation calculator for ${coin} with today's price: ${calcUrl("liquidation-calculator", coin)}` : ""), NFA].join("\n"));
 }
 
 // The closing lines of a signal check, in the answer's language (the check itself is already translated).
@@ -211,7 +225,9 @@ export async function checkSignal(a, nowMs = Date.now()) {
   const r = await checkMessage(text, posted, lang, nowMs);
   let t = htmlToText(r.html); const cut = t.indexOf("\n\n" + t.split("\n").find(x => x.includes("utm_source=telegram")));
   if (cut > 0) t = t.slice(0, cut);
-  return txt(t + "\n\n" + CHECK_FOOT[lang]);
+  const out = txt(t + "\n\n" + CHECK_FOOT[lang]);
+  out.structuredContent = { calls: r.calls || [], only_first_3_checked: !!r.more, method: "https://signalcheckerhq.org/mcp-server/" };
+  return out;
 }
 
 export async function leverageCeiling(a, fetcher = fetch) {
@@ -238,15 +254,24 @@ export async function crashCheck(a, fetcher = fetch) {
   try { const r = await fetcher("https://signalcheckerhq.org/crash-check/data.json"); if (!r.ok) throw new Error(r.status); d = await r.json(); }
   catch (e) { return err("The Crash Check data didn't load just now. Try again in a minute."); }
   const want = typeof a.coin === "string" && a.coin.trim() ? a.coin.trim().toUpperCase() : null;
-  const win = ["biggest", "last24"].includes(a.window) ? [a.window] : ["biggest", "last24"];
+  const win = ["biggest", "last24", "rally"].includes(a.window) ? [a.window] : a.window === "all" ? ["biggest", "last24", "rally"] : ["biggest", "last24"];
   const any = d.events && d.events[win[0]] && d.events[win[0]].coins;
   if (!any) return err("The Crash Check data didn't load just now. Try again in a minute.");
   if (want && !any[want]) return err(`No Crash Check for ${want}. Covered: ${Object.keys(any).join(", ")}. Use leverage_survival for other coins.`);
   const show = [5, 10, 20, 50].filter((L) => d.levs.includes(L));
   const head = { biggest: "Biggest 24-hour Bitcoin drop of the last 30 days", last24: "Last 24 hours" };
-  const out = [`SignalCheckerHQ Crash Check (made ${d.made}; ${d.source}). For the ${d.win_h} hours ending at Bitcoin's lowest hour: each coin's fall from high to low, the share of the ${d.win_h} hourly long entries liquidated before the bottom, and the highest leverage a long opened at the top survived.`];
+  const out = [`SignalCheckerHQ Crash Check (made ${d.made}; ${d.source}). For each ${d.win_h}-hour window: each coin's move, the share of the ${d.win_h} hourly entries liquidated (longs in a drop, before the bottom; shorts in a rise, before the top), and the highest leverage that survived from the worst entry.`];
   for (const w of win) {
     const e = d.events[w]; if (!e) continue;
+    if (w === "rally") {
+      out.push("", `Biggest 24-hour Bitcoin rise of the last 30 days, for SHORTS (top ${e.top}):`);
+      for (const [c, v] of Object.entries(e.coins)) {
+        if (want && c !== want) continue;
+        const liq = show.map((L) => `${L}x ${v.liq[String(L)]}%`).join(", ");
+        out.push(`${v.name} (${c}): rose ${v.rise}% (${usdP(v.lo)} to ${usdP(v.hi)}); shorts liquidated: ${liq}; a short opened at the bottom survived up to ${v.bot_lev ? v.bot_lev + "x" : "no leverage tested"}.`);
+      }
+      continue;
+    }
     out.push("", `${head[w]} (bottom ${e.bottom}):`);
     for (const [c, v] of Object.entries(e.coins)) {
       if (want && c !== want) continue;
@@ -270,7 +295,7 @@ export async function callTool(name, args, nowMs) {
   return null;
 }
 
-const INSTRUCTIONS = "SignalCheckerHQ checks crypto trading claims on real prices with fees counted. Use check_signal_call when a user shares a signal post and asks whether it really won; liquidation_price and position_size for planning a leveraged trade; leverage_survival to show how often each leverage was liquidated on a coin's real hourly prices; leverage_ceiling for today's daily Leverage Ceiling on 12 major coins; crash_check for which leverage survived the latest and the biggest recent crypto drop. All tools are free and read-only. Results are about past prices, not forecasts or advice.";
+const INSTRUCTIONS = "SignalCheckerHQ checks crypto trading claims on real prices with fees counted. Use check_signal_call when a user shares a signal post and asks whether it really won; liquidation_price and position_size for planning a leveraged trade; leverage_survival to show how often each leverage was liquidated on a coin's real hourly prices; leverage_ceiling for today's daily Leverage Ceiling on 12 major coins; crash_check for which leverage survived the latest and the biggest recent crypto drop (and, with window 'rally', the biggest recent rise for shorts). All tools are free and read-only. Results are about past prices, not forecasts or advice.";
 
 export async function handleRpc(m, nowMs = Date.now()) {
   if (!m || m.jsonrpc !== "2.0" || typeof m.method !== "string") return { jsonrpc: "2.0", id: m && m.id !== undefined ? m.id : null, error: { code: -32600, message: "Invalid Request" } };
@@ -288,7 +313,7 @@ export async function handleRpc(m, nowMs = Date.now()) {
     case "tools/list": return ok({ tools: TOOLS });
     case "tools/call": {
       if (!TOOLS.some(t => t.name === p.name)) return bad(-32602, "Unknown tool: " + p.name);
-      try { return ok(await callTool(p.name, p.arguments, nowMs)); }
+      try { return ok(await tool(p.name, { "mcp.method": "tools/call" }, async () => { const r = await callTool(p.name, p.arguments, nowMs); note({ "tool.is_error": !!(r && r.isError), "tool.calls_returned": r && r.structuredContent && r.structuredContent.calls ? r.structuredContent.calls.length : null }); return r; })); }
       catch (e) { return ok(err("The check failed: " + (e && e.message || "error") + ". Try again in a minute.")); }
     }
     case "resources/list": return ok({ resources: [] });
@@ -319,7 +344,7 @@ export async function countTools(msgs, kv, day = new Date().toISOString().slice(
   }
 }
 
-export async function onRequestPost({ request, env, waitUntil }) {
+export async function handlePost({ request, env, waitUntil }) {
   let body;
   try { body = await request.json(); } catch (e) { return J({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400); }
   const cnt = countTools(Array.isArray(body) ? body.slice(0, 10) : [body], env && env.SUBSCRIBERS).catch(() => {});
@@ -332,3 +357,6 @@ export async function onRequestPost({ request, env, waitUntil }) {
   const r = await handleRpc(body);
   return r ? J(r) : new Response(null, { status: 202, headers: CORS });
 }
+
+// Sentry Agent Tracing runs first (does nothing without SENTRY_DSN), then the MCP handler.
+export const onRequestPost = [sentryMiddleware, handlePost];

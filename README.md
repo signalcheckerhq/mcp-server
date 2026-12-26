@@ -24,6 +24,8 @@ All tools are annotated `readOnlyHint: true`.
 ## Listings
 Listed in the [Claude connectors directory](https://claude.ai/directory/connectors/signalcheckerhq) (community connector) and the official MCP Registry.
 
+[![SignalCheckerHQ MCP server](https://mcprush.com/badge/signalcheckerhq-mcp/card.svg)](https://mcprush.com/to/signalcheckerhq-mcp?ref=badge)
+
 ## Official MCP Registry
 Listed as `org.signalcheckerhq/signalcheckerhq` in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=signalcheckerhq) (remote, Streamable HTTP, no authentication).
 

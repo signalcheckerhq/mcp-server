@@ -26,6 +26,8 @@ Listed in the [Claude connectors directory](https://claude.ai/directory/connecto
 
 [![SignalCheckerHQ MCP server](https://mcprush.com/badge/signalcheckerhq-mcp/card.svg)](https://mcprush.com/to/signalcheckerhq-mcp?ref=badge)
 
+[![Emerging in Awesome AI Agents](https://img.shields.io/badge/Emerging_in-Awesome_AI_Agents-0969da)](https://nipunaranasinghe.github.io/awesome-ai-agents/#emerging?q=SignalCheckerHQ%20MCP)
+
 ## Official MCP Registry
 Listed as `org.signalcheckerhq/signalcheckerhq` in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=signalcheckerhq) (remote, Streamable HTTP, no authentication).
 

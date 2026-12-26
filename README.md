@@ -33,6 +33,23 @@ Listed as `org.signalcheckerhq/signalcheckerhq` in the [official MCP Registry](h
 
 **ChatGPT**: install the [SignalCheckerHQ app](https://chatgpt.com/plugins/plugin_asdk_app_6b102c43f9d48191a82433efbcabbed8). Or, where custom connectors are available (developer mode), add a connector with the same URL.
 
+**Cline** (VS Code): open the MCP Servers icon in the Cline panel → Remote Servers → Server Name `signalcheckerhq`, Server URL `https://signalcheckerhq.org/mcp`, Transport Type **Streamable HTTP** → Add Server. Or add this to `cline_mcp_settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "signalcheckerhq": {
+      "type": "streamableHttp",
+      "url": "https://signalcheckerhq.org/mcp",
+      "disabled": false,
+      "autoApprove": []
+    }
+  }
+}
+```
+
+No API key, no headers, nothing to install.
+
 **Cursor / VS Code / Windsurf / other clients:**
 
 ```json

@@ -18,14 +18,14 @@ const CORS = {
   "access-control-allow-headers": "content-type, mcp-protocol-version, mcp-session-id, authorization",
   "access-control-expose-headers": "mcp-protocol-version",
 };
-const NFA = "Past prices, not a forecast. Not financial advice. More free tools: https://signalcheckerhq.org/tools/";
+const NFA = "Past prices, not a forecast. Not financial advice.";
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
 export const TOOLS = [
   {
     name: "check_signal_call",
     title: "Check a crypto signal call after fees",
-    description: "Replays a crypto trading signal (a long/short call with entry, stop and targets, as posted in Telegram or Discord) on real exchange prices from the time it was posted, and returns what really happened: whether the entry filled, which targets were hit, whether the stop or liquidation came first, and the result after fees (and on margin when leverage is given). Use it when someone shares a signal and asks if it really won. Covers up to the first 3 calls in the text; calls must be at least 1 hour and at most about 30 days old.",
+    description: "Replays a crypto trading signal (a long/short call with entry, stop and targets, as posted in Telegram or Discord) on real exchange prices from the time it was posted, and returns what really happened: whether the entry filled, which targets were hit, whether the stop or liquidation came first, and the result after fees (and on margin when leverage is given). Use it when someone shares a signal and asks if it really won. Covers up to the first 3 calls in the text; the call must be at least 1 hour old and at most 12 months old; the replay covers up to 30 days after the post.",
     inputSchema: {
       type: "object",
       properties: {
@@ -178,14 +178,27 @@ export function positionSize(a) {
   return txt(out.join("\n"));
 }
 
+// Dec 31: edge cache for price requests (2xx only, 10 minutes; a negative TTL means never cache 3xx-5xx). Outside Cloudflare (tests) cf is ignored.
+// Coins a price source lists under another name.
+const ALIAS = { TON: "GRAM" };
+export const cachedFetch = (u, o) => fetch(u, Object.assign({}, o, { cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": 600, "300-599": -1 } } }));
+
 export async function leverageSurvival(a, nowMs = Date.now()) {
   const coin = String(a.coin || "").toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/(USDT|USDC|USD|PERP)$/, "").slice(0, 12);
   const lng = (a.side || "long") !== "short", H = Number.isInteger(a.hold_hours) ? a.hold_hours : 24, mm = (fin(a.maintenance_margin_pct) ? a.maintenance_margin_pct : 0.5) / 100;
   if (!coin || !(H >= 1 && H <= 168) || !(mm >= 0 && mm <= 0.05)) return err("Need a coin ticker, hold_hours 1–168 and maintenance_margin_pct 0–5.");
-  const end = Math.floor(nowMs / 3600e3) * 3600e3, start = end - (1000 + H + 2) * 3600e3;
-  const core = makeCore(LABELS.en, { order: ORDER, fetch: budgetFetch(12, nowMs) });
+  // Dec 31: always the same window (enough for the longest hold), so every side and hold time shares one cached price set
+  const end = Math.floor(nowMs / 3600e3) * 3600e3, start = end - (1000 + 168 + 2) * 3600e3;
+  const sym = ALIAS[coin] || coin;   // Gate.io renamed Toncoin to GRAM (Dec 2026); the answer still says TON
+  // Dec 31 fix (ChatGPT dashboard: 8.9% errors, P95 4.1 s): closed hourly candles never change, so price answers are cached
+  // at Cloudflare's edge for 10 minutes (the URLs are fixed to the hour, so every caller in the same hour shares them);
+  // only 2xx answers are cached, never a busy 429/5xx. A busy price source is now said as busy, not as "no prices".
+  const bf = budgetFetch(12, nowMs, undefined, cachedFetch);
+  const core = makeCore(LABELS.en, { order: ORDER, fetch: bf });
   let cs;
-  try { cs = (await core.candles(coin, start, end)).filter(c => c[0] * 1000 < end); } catch (e) { return err(`No hourly prices found for ${coin} on Coinbase, Gate.io or Binance.`); }
+  try { cs = (await core.candles(sym, start, end)).filter(c => c[0] * 1000 < end); } catch (e) {
+    if (bf.busy) return err(`The price source is busy right now, so ${coin} could not be checked. Please try again in a minute.`);
+    return err(`No hourly prices found for ${coin} on Gate.io, Coinbase or Binance. Check the ticker (for example BTC, ETH, SOL, PEPE).`); }
   const E = Math.min(1000, cs.length - H);
   if (E < 50) return err(`Not enough hourly prices for ${coin}.`);
   const off = cs.length - H - E, w = [];
@@ -199,11 +212,10 @@ export async function leverageSurvival(a, nowMs = Date.now()) {
   const safe = p => { const x = 1 / (q(p) + mm); return x < 10 ? x.toFixed(1) + "x" : Math.floor(x) + "x"; };
   const from = new Date(cs[off][0] * 1000).toISOString().slice(0, 10), to = new Date(cs[cs.length - 1][0] * 1000).toISOString().slice(0, 10);
   const rows = [2, 3, 5, 10, 20, 25, 50, 75, 100].map(L => `${String(L).padStart(3)}x: ${(share(L) * 100).toFixed(1).padStart(5)}% of entries liquidated`);
-  return txt([`${coin} ${lng ? "long" : "short"}, held ${H}h, ${E} hourly entries from ${from} to ${to} (source: ${({ cb: "Coinbase", gt: "Gate.io", bn: "Binance" })[core.src(coin)] || "exchange"}; isolated margin, ${(mm * 100).toFixed(2)}% maintenance margin):`,
+  return txt([`${coin} ${lng ? "long" : "short"}, held ${H}h, ${E} hourly entries from ${from} to ${to} (source: ${({ cb: "Coinbase", gt: "Gate.io", bn: "Binance", gf: "Gate.io futures" })[core.src(sym)] || "exchange"}${sym !== coin ? `, listed there as ${sym}` : ""}; isolated margin, ${(mm * 100).toFixed(2)}% maintenance margin):`,
     ...rows,
     `Highest leverage that 90% of entries survived: ${safe(0.9)}; 99% of entries: ${safe(0.99)}.`,
-    "Fees and funding not included. Interactive version: https://signalcheckerhq.org/leverage-survival-calculator/" +
-      (COIN_SLUG[coin] ? `\nLiquidation calculator for ${coin} with today's price: ${calcUrl("liquidation-calculator", coin)}` : ""), NFA].join("\n"));
+    "Fees and funding not included. Interactive version: https://signalcheckerhq.org/leverage-survival-calculator/?utm_source=mcp", NFA].join("\n"));
 }
 
 // The closing lines of a signal check, in the answer's language (the check itself is already translated).
@@ -240,14 +252,13 @@ export async function leverageCeiling(a, fetcher = fetch) {
   const line = (c, v) => {
     const k = v.ceiling, w7 = ago(v.history_1d_long, 7), w30 = ago(v.history_1d_long, 30);
     return `${v.name} (${c}): 1-day long ${k["1d_long"]}x, 1-day short ${k["1d_short"]}x, 1-week long ${k["1w_long"]}x, 1-week short ${k["1w_short"]}x` +
-      (w7 != null ? ` · 1-day long 7 days ago ${w7}x` : "") + (w30 != null ? `, 30 days ago ${w30}x` : "") + ` · ${v.page}?utm_source=mcp`;
+      (w7 != null ? ` · 1-day long 7 days ago ${w7}x` : "") + (w30 != null ? `, 30 days ago ${w30}x` : ""); // Dec 31: one link per answer (below), not one per coin
   };
   const rows = Object.entries(d.coins).filter(([c]) => !want || c === want).map(([c, v]) => line(c, v));
   return txt([`Leverage Ceiling (made ${d.made}): the highest leverage that 99 in 100 real entries survived over the last 1,000 hours, ${d.source}.`, ...rows,
-    "All coins, chart and free alert: https://signalcheckerhq.org/leverage-ceiling/?utm_source=mcp", "Data: CC BY 4.0, credit SignalCheckerHQ. Past price moves, fees and funding not included. Not a forecast, not financial advice."].join("\n"));
+    (want ? `Chart for ${want}: ${d.coins[want].page}?utm_source=mcp` : "All coins and chart: https://signalcheckerhq.org/leverage-ceiling/?utm_source=mcp"), "Data: CC BY 4.0, credit SignalCheckerHQ. Past price moves, fees and funding not included. Not a forecast, not financial advice."].join("\n"));
 }
 
-const STUDY = "https://signalcheckerhq.org/research/bitcoin-crash-december-2026/?utm_source=mcp";
 const usdP = (x) => "$" + (x >= 100 ? Math.round(x).toLocaleString("en-US") : x >= 1 ? x.toFixed(2) : x.toPrecision(3));
 export async function crashCheck(a, fetcher = fetch) {
   let d;
@@ -279,7 +290,7 @@ export async function crashCheck(a, fetcher = fetch) {
       out.push(`${v.name} (${c}): fell ${v.drop}% (${usdP(v.hi)} to ${usdP(v.lo)}); longs liquidated: ${liq}; a long opened at the top survived up to ${v.top_lev ? v.top_lev + "x" : "no leverage tested"}.`);
     }
   }
-  out.push("", "Full table and chart: https://signalcheckerhq.org/crash-check/?utm_source=mcp", `Study: Bitcoin's December 2026 crash in numbers: ${STUDY}`,
+  out.push("", "Full table and chart: https://signalcheckerhq.org/crash-check/?utm_source=mcp",
     "Lows differ by exchange (brief wicks). Data: CC BY 4.0, credit SignalCheckerHQ. Past price moves, fees and funding not included. Not a forecast, not financial advice.");
   return txt(out.join("\n"));
 }
@@ -295,7 +306,7 @@ export async function callTool(name, args, nowMs) {
   return null;
 }
 
-const INSTRUCTIONS = "SignalCheckerHQ checks crypto trading claims on real prices with fees counted. Use check_signal_call when a user shares a signal post and asks whether it really won; liquidation_price and position_size for planning a leveraged trade; leverage_survival to show how often each leverage was liquidated on a coin's real hourly prices; leverage_ceiling for today's daily Leverage Ceiling on 12 major coins; crash_check for which leverage survived the latest and the biggest recent crypto drop (and, with window 'rally', the biggest recent rise for shorts). All tools are free and read-only. Results are about past prices, not forecasts or advice.";
+const INSTRUCTIONS = "SignalCheckerHQ checks crypto trading claims on real prices with fees counted. If the user has no specific question yet, start by calling leverage_ceiling with no coin and show the result, then offer the other checks. Use check_signal_call when a user shares a signal post and asks whether it really won; liquidation_price and position_size for planning a leveraged trade; leverage_survival to show how often each leverage was liquidated on a coin's real hourly prices; leverage_ceiling for today's daily Leverage Ceiling on 12 major coins; crash_check for which leverage survived the latest and the biggest recent crypto drop (and, with window 'rally', the biggest recent rise for shorts). All tools are free and read-only. Results are about past prices, not forecasts or advice.";
 
 export async function handleRpc(m, nowMs = Date.now()) {
   if (!m || m.jsonrpc !== "2.0" || typeof m.method !== "string") return { jsonrpc: "2.0", id: m && m.id !== undefined ? m.id : null, error: { code: -32600, message: "Invalid Request" } };
